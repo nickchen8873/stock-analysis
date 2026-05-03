@@ -54,6 +54,12 @@ USER_AGENT = "Mozilla/5.0 (compatible; stock-analysis/0.1)"
 REQUEST_TIMEOUT = 30
 DEFAULT_DELAY_SEC = 1.0
 
+# Retry tuning. Per-call attempts = 1 + RETRY_COUNT.
+# Backoff: 5s, 15s. Catches transient JSON-decode errors (TWSE sometimes
+# returns empty / HTML on rate-limit) and connection blips.
+RETRY_COUNT = 2
+RETRY_BACKOFF_BASE_SEC = 5.0
+
 _COMMON_STOCK = re.compile(r"^\d{4}$")  # 4-digit pure digit: 共同股 / TDR / 4-碼 ETF
 
 
@@ -162,6 +168,41 @@ def parse_twse(data: dict) -> list[Quote]:
     return quotes
 
 
+def _get_json_with_retry(
+    session: requests.Session,
+    url: str,
+    params: dict,
+    label: str,
+) -> dict:
+    """GET + JSON parse with retry. Re-raises after final attempt.
+
+    Retries on:
+    - JSONDecodeError (TWSE/TPEx sometimes return empty body or HTML on
+      rate-limit / brief outage)
+    - ConnectionError / Timeout / 5xx via raise_for_status
+    """
+    last_err: Exception | None = None
+    for attempt in range(RETRY_COUNT + 1):
+        try:
+            r = session.get(
+                url,
+                params=params,
+                headers={"User-Agent": USER_AGENT},
+                timeout=REQUEST_TIMEOUT,
+            )
+            r.raise_for_status()
+            return r.json()
+        except (requests.RequestException, ValueError) as e:
+            last_err = e
+            if attempt < RETRY_COUNT:
+                wait = RETRY_BACKOFF_BASE_SEC * (3 ** attempt)  # 5s, 15s
+                print(f"    [retry] {label} attempt {attempt + 1} failed ({e!s:.80}); "
+                      f"sleeping {wait:.0f}s")
+                time.sleep(wait)
+    assert last_err is not None
+    raise last_err
+
+
 def fetch_twse(trade_date: date, session: requests.Session) -> list[Quote]:
     """Fetch TWSE 上市. Returns [] on non-trading days."""
     params = {
@@ -169,11 +210,8 @@ def fetch_twse(trade_date: date, session: requests.Session) -> list[Quote]:
         "date": trade_date.strftime("%Y%m%d"),
         "type": "ALLBUT0999",
     }
-    r = session.get(
-        TWSE_URL, params=params, headers={"User-Agent": USER_AGENT}, timeout=REQUEST_TIMEOUT
-    )
-    r.raise_for_status()
-    return parse_twse(r.json())
+    data = _get_json_with_retry(session, TWSE_URL, params, label=f"TWSE {trade_date}")
+    return parse_twse(data)
 
 
 # ---------- TPEx ----------
@@ -224,11 +262,8 @@ def fetch_tpex(trade_date: date, session: requests.Session) -> list[Quote]:
         "date": trade_date.strftime("%Y/%m/%d"),
         "response": "json",
     }
-    r = session.get(
-        TPEX_URL, params=params, headers={"User-Agent": USER_AGENT}, timeout=REQUEST_TIMEOUT
-    )
-    r.raise_for_status()
-    return parse_tpex(r.json())
+    data = _get_json_with_retry(session, TPEX_URL, params, label=f"TPEx {trade_date}")
+    return parse_tpex(data)
 
 
 # ---------- persistence ----------

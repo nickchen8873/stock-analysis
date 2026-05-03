@@ -1,9 +1,13 @@
-"""Unit tests for fetch_eod parsers (no network — synthetic JSON)."""
+"""Unit tests for fetch_eod parsers + retry (no network — synthetic JSON)."""
 from __future__ import annotations
 
 from decimal import Decimal
+from unittest.mock import MagicMock
 
-from scripts.fetch_eod import parse_tpex, parse_twse
+import pytest
+import requests
+
+from scripts.fetch_eod import _get_json_with_retry, parse_tpex, parse_twse
 
 
 # --- TWSE ---
@@ -148,3 +152,53 @@ def test_parse_tpex_holiday_returns_empty():
 
 def test_parse_tpex_bad_stat_returns_empty():
     assert parse_tpex({"stat": "error"}) == []
+
+
+# --- retry ---
+
+
+def _resp(json_value=None, json_raises=None):
+    r = MagicMock()
+    r.raise_for_status.return_value = None
+    if json_raises is not None:
+        r.json.side_effect = json_raises
+    else:
+        r.json.return_value = json_value
+    return r
+
+
+def test_retry_succeeds_after_transient_failure(monkeypatch):
+    """Retry on JSONDecodeError, then succeed."""
+    monkeypatch.setattr("scripts.fetch_eod.time.sleep", lambda *_: None)
+    sess = MagicMock(spec=requests.Session)
+    sess.get.side_effect = [
+        _resp(json_raises=ValueError("Expecting value: line 1 column 1 (char 0)")),
+        _resp(json_value={"stat": "OK", "tables": []}),
+    ]
+    out = _get_json_with_retry(sess, "https://example.invalid", {}, "TEST")
+    assert out == {"stat": "OK", "tables": []}
+    assert sess.get.call_count == 2
+
+
+def test_retry_gives_up_after_attempts(monkeypatch):
+    """After RETRY_COUNT+1 attempts, raise the last error."""
+    monkeypatch.setattr("scripts.fetch_eod.time.sleep", lambda *_: None)
+    sess = MagicMock(spec=requests.Session)
+    sess.get.side_effect = [
+        _resp(json_raises=ValueError("err1")),
+        _resp(json_raises=ValueError("err2")),
+        _resp(json_raises=ValueError("err3")),
+    ]
+    with pytest.raises(ValueError, match="err3"):
+        _get_json_with_retry(sess, "https://example.invalid", {}, "TEST")
+    assert sess.get.call_count == 3  # 1 + RETRY_COUNT (=2)
+
+
+def test_retry_passes_through_request_exception(monkeypatch):
+    """Connection errors retry too, then raise."""
+    monkeypatch.setattr("scripts.fetch_eod.time.sleep", lambda *_: None)
+    sess = MagicMock(spec=requests.Session)
+    sess.get.side_effect = requests.ConnectionError("network down")
+    with pytest.raises(requests.ConnectionError):
+        _get_json_with_retry(sess, "https://example.invalid", {}, "TEST")
+    assert sess.get.call_count == 3
