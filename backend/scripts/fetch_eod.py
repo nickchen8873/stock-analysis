@@ -489,7 +489,10 @@ def main() -> int:
             print(f"\n標記 {n_stale} 檔 stale 股票 is_active=False"
                   f"（>={args.stale_threshold} 個交易日未出現）")
 
-    print("\n重算技術指標（全部 active 股票）...")
+    # Incremental: only recompute the days we just touched. Loads
+    # 260+N days of history per stock so rolling windows stay correct.
+    incremental_days = max(1, successful)
+    print(f"\n重算技術指標（增量模式 last_n_days={incremental_days}）...")
     with SessionLocal() as db:
         stocks = (
             db.execute(select(Stock).where(Stock.is_active.is_(True)).order_by(Stock.symbol))
@@ -497,7 +500,7 @@ def main() -> int:
             .all()
         )
         for s in stocks:
-            compute_for_stock(db, s, use_adj_close=True)
+            compute_for_stock(db, s, use_adj_close=True, last_n_days=incremental_days)
         db.commit()
         print(f"  done: {len(stocks)} stocks")
 

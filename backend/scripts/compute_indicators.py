@@ -4,8 +4,17 @@ Reads daily_prices from PostgreSQL, runs `app.indicators.compute_all` per
 stock, and upserts into technical_indicators (idempotent — re-running
 overwrites the same rows).
 
+Two modes:
+- Full (default): load all daily_prices history, upsert every indicator row.
+  Use after backfills, schema changes, or bug fixes to indicator math.
+- Incremental (--last-n-days N): only upsert the last N rows. Loads
+  HISTORY_BUFFER_DAYS + N rows of price history so rolling windows
+  (sma200 / 52w high / cross_recent_days) are computed correctly.
+  Use after a normal EOD update where you just added 1-3 days of data.
+
 Usage (from backend/):
-    python -m scripts.compute_indicators
+    python -m scripts.compute_indicators                 # full recompute
+    python -m scripts.compute_indicators --last-n-days 1 # EOD incremental
     python -m scripts.compute_indicators --symbol 2330
     python -m scripts.compute_indicators --no-adj-close
 """
@@ -27,6 +36,15 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from app.db import SessionLocal
 from app.indicators import compute_all
 from app.models import DailyPrice, Stock, TechnicalIndicator
+
+# Enough lookback for the longest rolling window we use:
+#   sma200 needs 199 prior + today      = 200
+#   52w high needs 251 prior + today    = 252
+#   cross_recent_days lookback          = 60 (smaller, dominated)
+#   slope on top of any sma             = +5
+# 260 = 252 + 5 + a small safety margin.
+HISTORY_BUFFER_DAYS = 260
+
 
 NUMERIC_COLS = (
     "sma20", "sma60", "sma200",
@@ -64,16 +82,41 @@ def _row_payload(row: pd.Series, stock_id: int) -> dict:
     return payload
 
 
-def compute_for_stock(session, stock: Stock, use_adj_close: bool = True) -> int:
-    rows = (
-        session.execute(
-            select(DailyPrice)
-            .where(DailyPrice.stock_id == stock.id)
-            .order_by(DailyPrice.trade_date.asc())
-        )
-        .scalars()
-        .all()
+def compute_for_stock(
+    session,
+    stock: Stock,
+    use_adj_close: bool = True,
+    last_n_days: int | None = None,
+) -> int:
+    """Compute and upsert technical indicators for one stock.
+
+    last_n_days=None : full recompute (load all history, upsert every row).
+    last_n_days=N    : load HISTORY_BUFFER_DAYS+N days of history, upsert
+                       only the last N indicator rows.
+    """
+    q = (
+        select(DailyPrice)
+        .where(DailyPrice.stock_id == stock.id)
     )
+    if last_n_days is None:
+        rows = (
+            session.execute(q.order_by(DailyPrice.trade_date.asc()))
+            .scalars()
+            .all()
+        )
+    else:
+        # Take the last (BUFFER + N) rows by trade_date desc, then flip to asc.
+        recent = (
+            session.execute(
+                q.order_by(DailyPrice.trade_date.desc()).limit(
+                    HISTORY_BUFFER_DAYS + last_n_days
+                )
+            )
+            .scalars()
+            .all()
+        )
+        rows = list(reversed(recent))
+
     if not rows:
         return 0
 
@@ -91,7 +134,16 @@ def compute_for_stock(session, stock: Stock, use_adj_close: bool = True) -> int:
         ]
     )
     indicators = compute_all(df)
-    payloads = [_row_payload(indicators.iloc[i], stock.id) for i in range(len(indicators))]
+
+    if last_n_days is None:
+        slice_start = 0
+    else:
+        slice_start = max(0, len(indicators) - last_n_days)
+
+    payloads = [
+        _row_payload(indicators.iloc[i], stock.id)
+        for i in range(slice_start, len(indicators))
+    ]
     if not payloads:
         return 0
 
@@ -113,6 +165,12 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--symbol", default=None, help="只算單一 symbol（不指定就算全部 active）")
     ap.add_argument("--no-adj-close", action="store_true", help="使用 close 而非 adj_close")
+    ap.add_argument(
+        "--last-n-days",
+        type=int,
+        default=None,
+        help="只 upsert 最近 N 天指標（增量模式），預設全量重算",
+    )
     args = ap.parse_args()
 
     use_adj = not args.no_adj_close
@@ -124,11 +182,17 @@ def main() -> None:
 
         total = 0
         for s in stocks:
-            n = compute_for_stock(session, s, use_adj_close=use_adj)
+            n = compute_for_stock(
+                session, s, use_adj_close=use_adj, last_n_days=args.last_n_days
+            )
             total += n
             print(f"{s.symbol:>6}  {n:>5} rows")
         session.commit()
-        print(f"\nUpserted {total} rows across {len(stocks)} stocks (use_adj_close={use_adj})")
+        mode = f"last_n_days={args.last_n_days}" if args.last_n_days else "full"
+        print(
+            f"\nUpserted {total} rows across {len(stocks)} stocks "
+            f"(use_adj_close={use_adj}, mode={mode})"
+        )
 
 
 if __name__ == "__main__":
