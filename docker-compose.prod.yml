@@ -1,0 +1,65 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: stock_pg
+    environment:
+      POSTGRES_USER: stock
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?missing POSTGRES_PASSWORD}
+      POSTGRES_DB: stock_analysis
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U stock -d stock_analysis"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    image: stock-analysis-backend:latest
+    container_name: stock_backend
+    environment:
+      DATABASE_URL: postgresql+psycopg://stock:${POSTGRES_PASSWORD}@postgres:5432/stock_analysis
+      TZ: Asia/Taipei
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+    # No ports exposed — Caddy proxies internally on the docker network
+
+  caddy:
+    image: caddy:2-alpine
+    container_name: stock_caddy
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    environment:
+      DOMAIN: ${DOMAIN:?missing DOMAIN}
+      EMAIL: ${EMAIL:?missing EMAIL}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./frontend/dist:/srv/frontend:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - backend
+    restart: unless-stopped
+
+  # One-off: build the Vue static files. Run with:
+  #   docker compose -f docker-compose.prod.yml --profile build run --rm frontend-build
+  frontend-build:
+    image: node:20-alpine
+    working_dir: /app
+    volumes:
+      - ./frontend:/app
+    command: sh -c "npm ci && npm run build"
+    profiles: ["build"]
+
+volumes:
+  postgres_data:
+  caddy_data:
+  caddy_config:

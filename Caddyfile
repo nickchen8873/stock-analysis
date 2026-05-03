@@ -1,0 +1,35 @@
+{
+	# Let's Encrypt email — passed in from .env via env var substitution
+	email {$EMAIL}
+}
+
+{$DOMAIN} {
+	encode gzip zstd
+
+	# API + healthcheck + Swagger → backend
+	@api path /api/* /healthz /docs /redoc /openapi.json
+	handle @api {
+		reverse_proxy backend:8000
+	}
+
+	# Everything else: SPA static files with HTML5 history fallback
+	handle {
+		root * /srv/frontend
+		try_files {path} /index.html
+		file_server
+	}
+
+	# Access log
+	log {
+		output file /data/access.log {
+			roll_size 10mb
+			roll_keep 5
+		}
+		format console
+	}
+}
+
+# www → bare redirect
+www.{$DOMAIN} {
+	redir https://{$DOMAIN}{uri} permanent
+}
