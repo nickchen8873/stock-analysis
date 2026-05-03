@@ -27,5 +27,6 @@ Thumbs.db
 
 # Local
 *.log
+logs/
 postgres_data/
 .tmp/

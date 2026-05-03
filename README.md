@@ -89,12 +89,47 @@ pytest
 - Python 3.13 對 X.509 strict 檢查太嚴格（TWSE 中間 CA 缺 SKI 擴充欄位），fetch_eod
   自動關掉 `VERIFY_X509_STRICT` 但仍驗證憑證鏈
 
-### EOD 排程（spec 11）
+### EOD 排程（spec 11）— Windows 工作排程器
 
-每天 16:00 主 / 20:00 補。建議用 cron / Windows 工作排程器跑：
+從 PowerShell 跑一次 installer，會註冊兩個 daily task：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File backend\scripts\setup_schedule.ps1
+```
+
+| 工作名稱 | 時間 | 用途 |
+|---|---|---|
+| `Stock EOD 1600 main` | 每日 16:00 | 主抓取（spec 11 主 job） |
+| `Stock EOD 2000 backup` | 每日 20:00 | 補抓（spec 11 補抓 job） |
+
+兩個 task 都跑 `run_eod.ps1`，內部呼叫 `python -m scripts.fetch_eod` —— 抓今天 + 增量 recompute（~1 分鐘以內）。
+Log 寫到 `logs/eod_YYYY-MM-DD.log`，每天一個檔。
+
+**前提**：Docker Postgres (`stock_analysis_pg`) 在 task 觸發時必須是啟動狀態。建議把 Docker Desktop 設為開機自啟。
+
+驗證安裝：
+```powershell
+schtasks /query /tn "Stock EOD 1600 main"
+schtasks /query /tn "Stock EOD 2000 backup"
+```
+
+手動觸發測試：
+```powershell
+schtasks /run /tn "Stock EOD 1600 main"
+```
+
+移除：
+```powershell
+schtasks /delete /tn "Stock EOD 1600 main" /f
+schtasks /delete /tn "Stock EOD 2000 backup" /f
+```
+
+---
+
+### 手動跑 EOD（不用排程）
 
 ```bash
-python -m scripts.fetch_eod   # 預設 = 今天，並重算指標
+python -m scripts.fetch_eod   # 預設 = 今天，並增量重算指標
 ```
 
 ## 結構
